@@ -12,6 +12,7 @@
 #include "llama-moe-cache.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
+#include "llama-accord-stage.h"
 #include "llama.h"
 
 #include <algorithm>
@@ -206,6 +207,9 @@ llama_context::llama_context(
 
     cparams.n_threads               = params.n_threads;
     cparams.n_threads_batch         = params.n_threads_batch;
+    cparams.il_start                = params.il_start;
+    cparams.il_end                  = params.il_end;
+    cparams.skip_output_head        = params.skip_output_head;
     cparams.yarn_ext_factor         = params.yarn_ext_factor  >= 0.0f ? params.yarn_ext_factor  : hparams.yarn_ext_factor;
     cparams.yarn_attn_factor        = params.yarn_attn_factor >= 0.0f ? params.yarn_attn_factor : hparams.yarn_attn_factor;
     cparams.yarn_beta_fast          = params.yarn_beta_fast   >= 0.0f ? params.yarn_beta_fast   : hparams.yarn_beta_fast;
@@ -1946,9 +1950,12 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
 
     const auto & hparams = model.hparams;
 
-    if (batch_inp.n_embd > 0 && batch_inp.n_embd != hparams.n_embd_inp_enc()) {
-        LLAMA_LOG_ERROR("%s: embd row width %zu does not match the encoder input %u\n",
-                __func__, batch_inp.n_embd, hparams.n_embd_inp_enc());
+    const size_t expected_embd = accord_is_output_head_only(cparams, hparams)
+        ? batch_inp.n_embd_inp
+        : (size_t) hparams.n_embd_inp_enc();
+    if (batch_inp.n_embd > 0 && batch_inp.n_embd != expected_embd) {
+        LLAMA_LOG_ERROR("%s: embd row width %zu does not match the encoder input %zu\n",
+                __func__, batch_inp.n_embd, expected_embd);
         return -1;
     }
 
@@ -2017,6 +2024,11 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
 
     n_outputs = n_outputs_all;
 
+    const bool write_h_nextn = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr;
+    if (write_h_nextn && ev_h_nextn_read && ev_h_nextn_read_recorded) {
+        ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
+    }
+
     const auto causal_attn_org = cparams.causal_attn;
 
     // always use non-causal attention for encoder graphs
@@ -2045,7 +2057,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     auto * t_embd_span = ubatch.span ? res->get_embd_span() : nullptr;
 
     // extract logits
-    if (logits.data && t_logits) {
+    if (logits.data && t_logits && n_outputs > 0) {
         ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
         GGML_ASSERT(backend_res != nullptr);
         GGML_ASSERT(logits.data != nullptr);
@@ -2056,7 +2068,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     // extract embeddings
     if (embd.data && t_embd_span) {
         output_embd_spans(ubatch, t_embd_span);
-    } else if (embd.data && t_embd) {
+    } else if (embd.data && t_embd && n_outputs > 0) {
         ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(sched.get(), t_embd);
         GGML_ASSERT(backend_embd != nullptr);
 
@@ -2110,14 +2122,21 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
         }
     }
 
-    // extract nextn embeddings (hidden state before the final output norm)
-    if (embd_nextn.data && t_h_nextn && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE) {
-        ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
-        GGML_ASSERT(backend_h != nullptr);
+    // extract nextn embeddings (hidden state for MTP drafters)
+    if (embd_nextn.data && t_h_nextn && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE && !write_h_nextn) {
+        const uint32_t n_rows = cparams.embeddings_nextn_masked ? n_outputs : n_tokens;
+        if (n_rows > 0) {
+            ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
+            GGML_ASSERT(backend_h != nullptr);
 
-        const uint32_t n_embd = hparams.n_embd_out();
-        GGML_ASSERT(n_outputs*n_embd <= (int64_t) embd_nextn.size);
-        ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn.data, 0, n_outputs*n_embd*sizeof(float));
+            const uint32_t n_embd = hparams.n_embd_out();
+            GGML_ASSERT((int64_t) n_rows*n_embd <= (int64_t) embd_nextn.size);
+            ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn.data, 0, (size_t) n_rows*n_embd*sizeof(float));
+        }
+    }
+    if (write_h_nextn && ev_h_nextn_written) {
+        ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);
+        ev_h_nextn_written_recorded = true;
     }
 
     // TODO: hacky solution
@@ -2725,6 +2744,14 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
         has_embd   = true;
     }
 
+    // Non-final multi-stage contexts never output logits; avoid allocating n_vocab * n_outputs_max * 4 B.
+    if (accord_is_non_final_stage(cparams, hparams.n_layer())) {
+        has_logits = false;
+        if (!has_embd && !has_embd_nextn) {
+            has_embd = true;
+        }
+    }
+
     size_t backend_float_count = 0;
     size_t backend_token_count = 0;
     size_t embd_layer_inp_float_count = 0;
@@ -3226,10 +3253,19 @@ ggml_status llama_context::graph_compute(
     }
 
     copy_experts.reset();
+    if (moe_cache) {
+        moe_cache->clear_remote_error();
+    }
 
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+    if (moe_cache && moe_cache->take_remote_error() && status == GGML_STATUS_SUCCESS) {
+        status = GGML_STATUS_FAILED;
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
+        if (moe_cache) {
+            moe_cache->drain_inflight();
+        }
     }
 
     // stop polling while the other backends wrap up
@@ -4549,6 +4585,9 @@ llama_context_params llama_context_default_params() {
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
+        /*.il_start                    =*/ 0,
+        /*.il_end                      =*/ -1,
+        /*.skip_output_head            =*/ false,
     };
 
     return result;

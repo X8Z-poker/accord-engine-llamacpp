@@ -1,4 +1,5 @@
 #include "models.h"
+#include "llama-accord-stage.h"
 
 void llama_model_llama::load_arch_hparams(llama_model_loader & ml) {
     uint32_t n_vocab = 0;
@@ -121,9 +122,11 @@ llama_model_llama::graph<embed>::graph(const llm_graph_params & params) : llm_gr
 
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f/sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    const auto st = accord_stage_bounds(cparams, n_layer);
 
-    for (int il = 0; il < n_layer; ++il) {
+    ggml_tensor * inp_out_ids = st.is_final ? build_inp_out_ids() : nullptr;
+
+    for (int il = st.l0; il < st.l1; ++il) {
         res->t_layer_inp[il] = inpL;
 
         ggml_tensor * inpSA = inpL;
@@ -159,7 +162,7 @@ llama_model_llama::graph<embed>::graph(const llm_graph_params & params) : llm_gr
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
             cb(cur, "attn_out", il);
         }
-        if (il == n_layer - 1 && inp_out_ids) {
+        if (il == st.l1 - 1 && st.is_final && inp_out_ids) {
             cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
@@ -210,7 +213,12 @@ llama_model_llama::graph<embed>::graph(const llm_graph_params & params) : llm_gr
         // input for next layer
         inpL = cur;
     }
+    accord_stage_record_exit_inp(res->t_layer_inp, st, inpL);
     cur = inpL;
+
+    if (accord_stage_early_return_embd(*this, st, model.output_norm, cur)) {
+        return;
+    }
 
     cur = build_norm(cur,
             model.output_norm, NULL,

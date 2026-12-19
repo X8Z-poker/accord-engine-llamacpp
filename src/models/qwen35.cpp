@@ -1,4 +1,5 @@
 #include "models.h"
+#include "llama-accord-stage.h"
 #include "llama-memory-recurrent.h"
 
 void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
@@ -167,11 +168,13 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
 
     auto * inp = build_inp_mem_hybrid();
 
+    const auto st = accord_stage_bounds(cparams, n_layer);
+
     ggml_tensor * inp_pos     = build_inp_pos();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    ggml_tensor * inp_out_ids = st.is_final ? build_inp_out_ids() : nullptr;
 
     // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
-    for (int il = 0; il < n_layer; ++il) {
+    for (int il = st.l0; il < st.l1; ++il) {
         res->t_layer_inp[il] = inpL;
 
         ggml_tensor * inpSA = inpL;
@@ -190,7 +193,7 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
             cur = build_layer_attn(inp->get_attn(), cur, inp_pos, il);
         }
 
-        if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
+        if (il == st.l1 - 1 && st.is_final && crop_before_nextn(inp_out_ids)) {
             cur   = ggml_get_rows(ctx0, cur,   inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
@@ -220,7 +223,12 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
         // Input for next layer
         inpL = cur;
     }
+    accord_stage_record_exit_inp(res->t_layer_inp, st, inpL);
     cur = inpL;
+
+    if (accord_stage_early_return_embd(*this, st, model.output_norm, cur)) {
+        return;
+    }
 
     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
 
@@ -550,6 +558,7 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     ASSERT_EMBD_OR_TOKEN(ubatch);
     if (ubatch.token) {
         ggml_tensor * tok_embd_w = layer.nextn.embed_tokens ? layer.nextn.embed_tokens : model.tok_embd;
+        GGML_ASSERT(tok_embd_w && "QWEN35 MTP: missing token embedding table");
 
         tok_embd = ggml_get_rows(ctx0, tok_embd_w, inp->tokens);
 

@@ -7,6 +7,7 @@
 #include "llama-mmap.h"
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
+#include "llama-accord-stage.h"
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -1503,6 +1504,7 @@ struct llama_model::impl {
     std::vector<layer_dev> dev_layer;
 
     bool has_tensor_overrides;
+    bool has_mtp_weights = false;
 
     std::vector<float> tensor_split_owned;
 };
@@ -1840,7 +1842,9 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
     // the reference computes the router in F32: https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/60d8d70770c6776ff598c94bb586a859a38244f1/inference/model.py#L565
     if (hparams.expert_gating_func == LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS || hparams.expert_router_f32) {
         for (const auto & layer : layers) {
-            prec_policy.set_acc(layer.ffn_gate_inp, GGML_PREC_F32);
+            if (layer.ffn_gate_inp) {
+                prec_policy.set_acc(layer.ffn_gate_inp, GGML_PREC_F32);
+            }
         }
     }
 
@@ -1991,6 +1995,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
         layers.resize(n_layer_all);
 
+        pimpl->has_mtp_weights = accord_model_has_mtp_weights(arch, hparams, ml);
+
         // call the per-model loading function
         load_arch_tensors(ml);
 
@@ -2010,7 +2016,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         post_arch_tensors(ml);
     }
 
-    ml.done_getting_tensors();
+    ml.done_getting_tensors(/*partial=*/ params.il_load_end >= 0 || params.skip_output_head);
 
     if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd)) {
         LLAMA_LOG_INFO("%s: enabling prefetch for '%s'\n", __func__, per_layer_tok_embd->name);
@@ -2361,7 +2367,9 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
             throw std::runtime_error("prism.hadamard.tied_output requires a latent token embedding");
         }
         hdmd.weight_blocks.emplace("token_embd.weight", it->second);
-    } else if (hdmd.inverse_blocks.count("token_embd.weight") && !ml.get_weight("output.weight")) {
+    } else if (hdmd.inverse_blocks.count("token_embd.weight") && !ml.get_weight("output.weight") &&
+               ((!params.skip_output_head && (params.il_load_end < 0 || params.il_load_end >= (int32_t) hparams.n_layer())) ||
+                params.load_output_head)) {
         throw std::runtime_error("a tied Hadamard output requires version 2 and tied_output=true");
     }
 }
@@ -2397,10 +2405,16 @@ void llama_model_base::load_tensors_hadamard() {
             if (hdmd.tied_output && weight_name == "token_embd.weight") {
                 weight = target == &hdmd.rot ? output : tok_embd;
                 if (!weight || strcmp(weight->name, "token_embd.weight") != 0) {
+                    if (params.il_load_end >= 0 || params.skip_output_head) {
+                        continue;
+                    }
                     throw std::runtime_error("prism.hadamard.tied_output is not bound to the token embedding");
                 }
             }
             if (weight == nullptr) {
+                if (params.il_load_end >= 0 || params.skip_output_head) {
+                    continue;
+                }
                 throw std::runtime_error(format("prism.hadamard weight not found: %s", weight_name.c_str()));
             }
             if (weight->ne[0] % block_size != 0) {
@@ -2534,6 +2548,10 @@ void llama_model_base::load_tensors_hadamard() {
 }
 
 ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
+    if (accord_stage_should_skip_tensor(arch, params, hparams, ml.load_mtp, pimpl->has_mtp_weights, tok_embd != nullptr, tn, flags)) {
+        return nullptr;
+    }
+
     const buft_list_t * buft_list_layer = nullptr;
     if (tn.bid != -1) {
         // blocks that are not model layers (e.g. the blocks of a head) go with the output
@@ -3069,6 +3087,15 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
     if (arch == LLM_ARCH_LFM3 && !hparams.causal_attn) {
         return nullptr;
     }
+    if (accord_is_output_head_only(cparams, hparams)) {
+        return nullptr;
+    }
+
+    const bool has_stage_window = accord_has_stage_window(cparams, hparams);
+    const auto st_win           = accord_stage_bounds(cparams, hparams.n_layer());
+    auto stage_filter = [&](llama_memory_i::layer_filter_cb orig) -> llama_memory_i::layer_filter_cb {
+        return accord_stage_filter(cparams, hparams, std::move(orig));
+    };
 
     switch (arch) {
         // Models that need specific instantiation should be handled in the
@@ -3113,8 +3140,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         cparams.n_seq_max,
                         hparams.n_swa,
                         hparams.swa_type,
-                        nullptr,
-                        filter_idx,
+                        stage_filter(nullptr),
+                        stage_filter(std::move(filter_idx)),
                         nullptr);
             } break;
         case LLM_ARCH_GLM_DSA:
@@ -3141,7 +3168,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             hparams.n_swa,
                             hparams.swa_type,
                             nullptr,
-                            filter,
+                            stage_filter(std::move(filter)),
                             nullptr,
                             nullptr);
                 } else {
@@ -3165,8 +3192,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             cparams.n_seq_max,
                             hparams.n_swa,
                             hparams.swa_type,
-                            filter_mla,
-                            filter_lid,
+                            stage_filter(std::move(filter_mla)),
+                            stage_filter(std::move(filter_lid)),
                             nullptr);
                 }
             } break;
@@ -3192,8 +3219,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         cparams.n_seq_max,
                         hparams.n_swa,
                         hparams.swa_type,
-                        nullptr,
-                        filter_lid,
+                        stage_filter(nullptr),
+                        stage_filter(std::move(filter_lid)),
                         reuse);
             } break;
         case LLM_ARCH_GLM5_NEXT:
@@ -3237,9 +3264,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     /* rs_replay         */ cparams.rs_replay,
                     /* offload           */ cparams.offload_kqv,
                     /* unified           */ cparams.kv_unified,
-                    /* filter_attn       */ std::move(filter_attn),
-                    /* filter_recr       */ std::move(filter_recr),
-                    /* filter_idx        */ std::move(filter_idx));
+                    /* filter_attn       */ stage_filter(std::move(filter_attn)),
+                    /* filter_recr       */ stage_filter(std::move(filter_recr)),
+                    /* filter_idx        */ stage_filter(std::move(filter_idx)));
             } break;
         case LLM_ARCH_MOSHI:
             {
@@ -3258,7 +3285,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         hparams.n_swa,
                         LLAMA_SWA_TYPE_STANDARD,
                         nullptr,
-                        nullptr,
+                        stage_filter(nullptr),
                         nullptr,
                         nullptr);
             } break;
@@ -3280,7 +3307,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             hparams.n_swa,
                             hparams.swa_type,
                             nullptr,
-                            nullptr,
+                            stage_filter(nullptr),
                             nullptr,
                             nullptr);
                 } else {
@@ -3299,8 +3326,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             cparams.n_seq_max,
                             hparams.n_swa,
                             hparams.swa_type,
-                            nullptr,
-                            filter_lid,
+                            stage_filter(nullptr),
+                            stage_filter(std::move(filter_lid)),
                             nullptr);
                 }
             } break;
@@ -3328,7 +3355,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             hparams.n_swa,
                             hparams.swa_type,
                             nullptr,
-                            filter,
+                            stage_filter(std::move(filter)),
                             nullptr,
                             nullptr);
                 } else {
@@ -3351,8 +3378,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             cparams.n_ctx_seq,
                             cparams.n_seq_max,
                             cparams.n_ubatch,
-                            filter_mla,
-                            filter_lid,
+                            stage_filter(std::move(filter_mla)),
+                            stage_filter(std::move(filter_lid)),
                             nullptr);
                 }
             } break;
@@ -3379,7 +3406,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             cparams.n_seq_max,
                             cparams.n_ubatch,
                             nullptr,
-                            filter_mtp,
+                            stage_filter(filter_mtp),
                             nullptr,
                             nullptr);
                 } else {
@@ -3396,7 +3423,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             cparams.n_seq_max,
                             cparams.n_ubatch,
                             cparams.n_rs_seq,
-                            nullptr,
+                            stage_filter(nullptr),
                             nullptr);
                 }
             } break;
@@ -3419,7 +3446,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             cparams.n_seq_max,
                             cparams.n_ubatch,
                             nullptr,
-                            nullptr,
+                            stage_filter(nullptr),
                             nullptr,
                             nullptr);
                     break;
@@ -3450,7 +3477,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             cparams.n_seq_max,
                             cparams.n_rs_seq,
                             false,
-                            nullptr);
+                            stage_filter(nullptr));
                 } else if (llm_arch_is_hybrid(arch) && !mtp_on_hybrid_qwen && !mtp_on_hybrid_nemotron) {
                     // The main difference between hybrid architectures is the
                     // layer filters, so pick the right one here
@@ -3505,6 +3532,20 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             if (filter_idx) {
                                 filter_idx = [&](uint32_t il) { return il >= hparams.n_layer(); };
                             }
+                        }
+                    }
+
+                    if (has_stage_window) {
+                        if (!filter_attn) {
+                            filter_attn = [&](int32_t il) { return !hparams.is_recr(il); };
+                        }
+                        if (!filter_recr) {
+                            filter_recr = [&](int32_t il) { return hparams.is_recr(il); };
+                        }
+                        filter_attn = stage_filter(std::move(filter_attn));
+                        filter_recr = stage_filter(std::move(filter_recr));
+                        if (filter_idx) {
+                            filter_idx = stage_filter(std::move(filter_idx));
                         }
                     }
 
@@ -3596,6 +3637,18 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         }
                     }
 
+                    if (has_stage_window && arch == LLM_ARCH_GEMMA4 && reuse) {
+                        for (int32_t il = st_win.l0; il < st_win.l1; ++il) {
+                            const int32_t src = reuse(il);
+                            if (src >= 0 && (src < st_win.l0 || src >= st_win.l1)) {
+                                throw std::runtime_error(format(
+                                    "gemma4 layer %d reuses KV cache from layer %d outside stage window [%d, %d)",
+                                    il, src, st_win.l0, st_win.l1));
+                            }
+                        }
+                    }
+                    filter = stage_filter(std::move(filter));
+
                     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
                         GGML_ASSERT(hparams.is_swa_any());
 
@@ -3674,23 +3727,152 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
     return res;
 }
 
+namespace {
+
+// Stateless output-head-only graph for HeadOutput mode (il_start >= n_layer, memory == nullptr).
+// Evaluates external final-layer hidden states [n_tokens x row_width] through the model's exact
+// final norm (or qwen4exp hc_head mixer), exposes t_h_nextn when enabled, and projects logits.
+struct accord_output_head_graph : public llm_graph_context {
+    accord_output_head_graph(const llm_graph_params & params) : llm_graph_context(params) {
+        ggml_tensor * inpL = build_inp_embd(model.tok_embd);
+        cb(inpL, "model.input_embed", -1);
+        ggml_build_forward_expand(gf, inpL);
+
+        const bool want_logits = (n_outputs > 0) && (model.output != nullptr);
+        ggml_tensor * inp_out_ids = want_logits ? build_inp_out_ids() : nullptr;
+
+        if (hparams.dsv4_hc_mult > 1 && model.hc_head_norm != nullptr) {
+            const int64_t hc     = hparams.dsv4_hc_mult;
+            const int64_t hc_dim = hc * n_embd;
+
+            ggml_tensor * res_hc = ggml_reshape_3d(ctx0, inpL, n_embd, hc, n_tokens);
+            if (cparams.embeddings_nextn) {
+                res->t_h_nextn = ggml_reshape_2d(ctx0, res_hc, hc_dim, n_tokens);
+                cb(res->t_h_nextn, "h_nextn", -1);
+                ggml_build_forward_expand(gf, res->t_h_nextn);
+            }
+
+            if (!want_logits) {
+                return;
+            }
+
+            if (inp_out_ids != nullptr) {
+                res_hc = ggml_reshape_2d(ctx0, res_hc, hc_dim, res_hc->ne[2]);
+                res_hc = ggml_get_rows(ctx0, res_hc, inp_out_ids);
+                res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
+            }
+
+            const int64_t nt = res_hc->ne[2];
+            ggml_tensor * xn = ggml_rms_norm(ctx0, res_hc, hparams.f_norm_rms_eps);
+            cb(xn, "norm", -1);
+            xn = ggml_mul(ctx0, xn, model.hc_head_norm);
+            xn = ggml_reshape_2d(ctx0, xn, hc_dim, nt);
+            cb(xn, "hc_norm", -1);
+
+            ggml_tensor * lo = ggml_scale(ctx0, build_lora_mm(model.hc_head_down, xn), 1.0f / (float) hc);
+            lo = ggml_silu(ctx0, lo);
+            ggml_tensor * gate = build_lora_mm(model.hc_head_up, lo);
+            cb(gate, "hc_gate", -1);
+
+            ggml_tensor * gated = ggml_mul(ctx0, xn, ggml_sigmoid(ctx0, gate));
+            gated = ggml_reshape_3d(ctx0, gated, n_embd, hc, nt);
+
+            ggml_tensor * mixed = ggml_view_2d(ctx0, gated, n_embd, nt,
+                    ggml_row_size(gated->type, n_embd) * hc, 0);
+            mixed = ggml_cont(ctx0, mixed);
+            for (int64_t c = 1; c < hc; ++c) {
+                ggml_tensor * s = ggml_view_2d(ctx0, gated, n_embd, nt,
+                        ggml_row_size(gated->type, n_embd) * hc,
+                        ggml_row_size(gated->type, n_embd) * c);
+                mixed = ggml_add(ctx0, mixed, s);
+            }
+            ggml_tensor * cur = ggml_scale(ctx0, mixed, 1.0f / (float) hc);
+            cb(cur, "result_norm", -1);
+            res->t_embd = cur;
+
+            cur = build_lora_mm(model.output, cur);
+            cb(cur, "result_output", -1);
+            res->t_logits = cur;
+            return;
+        }
+
+        ggml_tensor * cur = inpL;
+        if (want_logits && crop_before_nextn(inp_out_ids)) {
+            cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+        }
+
+        if (model.output_norm != nullptr) {
+            cur = build_norm(cur, model.output_norm, model.output_norm_b, LLM_NORM_RMS, -1);
+        }
+
+        if (cparams.embeddings_nextn) {
+            cb(cur, "h_nextn", -1);
+            res->t_h_nextn = cur;
+            ggml_build_forward_expand(gf, res->t_h_nextn);
+        }
+
+        if (!want_logits) {
+            return;
+        }
+
+        if (crop_after_nextn(inp_out_ids)) {
+            cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+        }
+
+        cb(cur, "result_norm", -1);
+        res->t_embd = cur;
+
+        cur = build_lora_mm(model.output, cur);
+        if (model.output_b != nullptr) {
+            cb(cur, "result_output_no_bias", -1);
+            cur = ggml_add(ctx0, cur, model.output_b);
+        }
+        if (hparams.f_logit_scale) {
+            cur = ggml_scale(ctx0, cur, hparams.f_logit_scale);
+        }
+        if (hparams.f_final_logit_softcapping) {
+            cur = ggml_scale(ctx0, cur, 1.0f / hparams.f_final_logit_softcapping);
+            cur = ggml_tanh(ctx0, cur);
+            cur = ggml_scale(ctx0, cur, hparams.f_final_logit_softcapping);
+        }
+
+        cb(cur, "result_output", -1);
+        res->t_logits = cur;
+    }
+};
+
+} // namespace
+
 ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
-    std::unique_ptr<llm_graph_context> llm = build_arch_graph(params);
+    std::unique_ptr<llm_graph_context> llm =
+        (params.gtype != LLM_GRAPH_TYPE_DECODER_MTP && accord_is_output_head_only(params.cparams, hparams))
+            ? std::make_unique<accord_output_head_graph>(params)
+            : build_arch_graph(params);
 
-    // add on pooling layer
-    llm->build_pooling(cls, cls_b, cls_out, cls_out_b, cls_norm);
+    const bool is_non_final_stage =
+        params.gtype != LLM_GRAPH_TYPE_DECODER_MTP &&
+        accord_is_non_final_stage(params.cparams, hparams.n_layer());
 
-    // add the LM head (if the context outputs logits)
-    llm->build_logits();
+    if (is_non_final_stage) {
+        if (llm->res->t_embd != nullptr) {
+            ggml_build_forward_expand(llm->res->get_gf(), llm->res->t_embd);
+        }
+    } else {
+        // add on pooling layer
+        llm->build_pooling(cls, cls_b, cls_out, cls_out_b, cls_norm);
 
-    // add backend sampling layers (if any)
-    llm->build_sampling();
+        // add the LM head (if the context outputs logits)
+        llm->build_logits();
 
-    // if the gguf model was converted with --sentence-transformers-dense-modules
-    // there will be two additional dense projection layers
-    // dense linear projections are applied after pooling
-    // TODO: move reranking logic here and generalize
-    llm->build_dense_out(dense_2_out_layers, dense_2_out_layers_b, dense_3_out_layers);
+        // add backend sampling layers (if any)
+        llm->build_sampling();
+
+        // if the gguf model was converted with --sentence-transformers-dense-modules
+        // there will be two additional dense projection layers
+        // dense linear projections are applied after pooling
+        // TODO: move reranking logic here and generalize
+        llm->build_dense_out(dense_2_out_layers, dense_2_out_layers_b, dense_3_out_layers);
+    }
 
     llm->build_layer_inp_dev();
 
@@ -3719,12 +3901,16 @@ llama_model_params llama_model_default_params() {
         /*.progress_callback           =*/ nullptr,
         /*.progress_callback_user_data =*/ nullptr,
         /*.kv_overrides                =*/ nullptr,
+        /*.il_load_start               =*/ 0,
+        /*.il_load_end                 =*/ -1,
         /*.vocab_only                  =*/ false,
         /*.check_tensors               =*/ false,
         /*.use_extra_bufts             =*/ true,
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
+        /*.load_output_head            =*/ false,
+        /*.skip_output_head            =*/ false,
     };
 
     return result;
@@ -3752,6 +3938,86 @@ int32_t llama_model_n_embd_inp(const llama_model * model) {
 
 int32_t llama_model_n_embd_out(const llama_model * model) {
     return model->hparams.n_embd_out();
+}
+
+int32_t llama_model_stage_hc_mult(const llama_model * model) {
+    if (!model) {
+        return 1;
+    }
+    return model->hparams.dsv4_hc_mult > 1 ? (int32_t) model->hparams.dsv4_hc_mult : 1;
+}
+
+bool llama_model_stage_size_breakdown(
+        const llama_model * model,
+        uint64_t * out_non_expert_bytes,
+        uint64_t * out_expert_bytes) {
+    if (out_non_expert_bytes) {
+        *out_non_expert_bytes = 0;
+    }
+    if (out_expert_bytes) {
+        *out_expert_bytes = 0;
+    }
+    if (!model) {
+        return false;
+    }
+
+    uint64_t non_expert_bytes = 0;
+    uint64_t expert_bytes     = 0;
+
+    for (const auto & [name, tensor] : model->tensors_by_name) {
+        if (!tensor) {
+            continue;
+        }
+        const uint64_t nbytes = (uint64_t) ggml_nbytes(tensor);
+        if (name.find("_exps") != std::string::npos) {
+            expert_bytes += nbytes;
+        } else {
+            non_expert_bytes += nbytes;
+        }
+    }
+
+    if (out_non_expert_bytes) {
+        *out_non_expert_bytes = non_expert_bytes;
+    }
+    if (out_expert_bytes) {
+        *out_expert_bytes = expert_bytes;
+    }
+    return true;
+}
+
+uint64_t llama_model_stage_estimate_kv_bytes(
+        const llama_model * model,
+        int32_t stage_lo,
+        int32_t stage_hi,
+        int32_t max_context,
+        enum ggml_type type_k,
+        enum ggml_type type_v,
+        uint32_t n_rs_seq) {
+    if (!model) {
+        return 0;
+    }
+    return accord_stage_estimate_kv_bytes(
+            model->arch, model->hparams, stage_lo, stage_hi, max_context, type_k, type_v, n_rs_seq);
+}
+
+struct llama_model_accord_pimpl_access : llama_model {
+    static bool has_mtp_weights(const llama_model * model) {
+        if (!model) {
+            return false;
+        }
+        constexpr auto pimpl_ptr = &llama_model_accord_pimpl_access::pimpl;
+        const auto & p = model->*pimpl_ptr;
+        return p && p->has_mtp_weights;
+    }
+};
+
+int32_t llama_model_n_mtp_layers(const llama_model * model) {
+    if (!llama_model_accord_pimpl_access::has_mtp_weights(model)) {
+        return 0;
+    }
+    const uint32_t n_layer     = model->hparams.n_layer();
+    const uint32_t n_layer_all = model->hparams.n_layer_all;
+    return n_layer_all > n_layer ? (int32_t) (n_layer_all - n_layer) : 0;
 }
 
 int32_t llama_model_n_layer(const llama_model * model) {

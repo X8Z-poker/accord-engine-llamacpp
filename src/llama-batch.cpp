@@ -6,6 +6,7 @@
 #include "llama-hparams.h"
 #include "llama-model.h"
 #include "llama-context.h"
+#include "llama-accord-stage.h"
 
 #include <cassert>
 #include <cstring>
@@ -1275,6 +1276,13 @@ size_t llama_batch_ext_select_n_embd_inp(llama_context_type ctx_type, llm_arch a
     return hparams.n_embd_inp();
 }
 
+static size_t llama_batch_ext_select_n_embd_inp_for_ctx(const llama_cparams & cparams, llm_arch arch, const llama_hparams & hparams) {
+    if (accord_stage_uses_hc_hidden_in(cparams, hparams)) {
+        return (size_t) hparams.dsv4_hc_mult * hparams.n_embd;
+    }
+    return llama_batch_ext_select_n_embd_inp(cparams.ctx_type, arch, hparams);
+}
+
 size_t llama_batch_ext_select_n_embd_state(llama_context_type ctx_type, const llama_hparams & hparams) {
     if (ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
         return hparams.n_embd_out();
@@ -1292,7 +1300,7 @@ size_t llama_batch_ext_select_n_embd_state(llama_context_type ctx_type, const ll
 
 llama_batch_ext::llama_batch_ext(llama_context * ctx) :
         n_tokens_max(llama_n_batch(ctx)),
-        n_embd_inp(llama_batch_ext_select_n_embd_inp(ctx->get_cparams().ctx_type, llama_get_model(ctx)->arch, llama_get_model(ctx)->hparams)),
+        n_embd_inp(llama_batch_ext_select_n_embd_inp_for_ctx(ctx->get_cparams(), llama_get_model(ctx)->arch, llama_get_model(ctx)->hparams)),
         n_embd_inp_enc(llama_get_model(ctx)->hparams.n_embd_inp_enc()),
         n_embd_state(llama_batch_ext_select_n_embd_state(ctx->get_cparams().ctx_type, llama_get_model(ctx)->hparams)),
         n_seq_max(llama_n_seq_max(ctx)),
@@ -1620,7 +1628,7 @@ bool llama_batch_ext_set_attn_scope(llama_batch_ext * batch, int32_t idx, int32_
 
 // llama_batch_compat
 
-void llama_batch_compat::init(llama_batch_ext & dst, const llama_batch & batch_inp, size_t n_embd_row) {
+static void llama_batch_compat_init_impl(llama_batch_ext & dst, const llama_batch & batch_inp, size_t n_embd_row, bool stage_1d_pos) {
     llama_batch_ext * batch_ext = &dst;
 
     if (n_embd_row == 0) {
@@ -1652,7 +1660,13 @@ void llama_batch_compat::init(llama_batch_ext & dst, const llama_batch & batch_i
         }
 
         // position(s)
-        if (batch_inp.pos) {
+        if (stage_1d_pos && !has_token) {
+            // non-head stage hidden-state batch carries 1D text positions; expand [p, p, p, 0] for M-RoPE
+            const llama_pos p = batch_inp.pos ? batch_inp.pos[i] : pos_next[sids[0]]++;
+            for (uint32_t j = 0; j < batch_ext->n_pos_per_embd; ++j) {
+                t.pos[j] = j < 3 ? p : 0;
+            }
+        } else if (batch_inp.pos) {
             if (has_token) {
                 // token batch: one position per token
                 t.pos[0] = batch_inp.pos[i];
@@ -1696,9 +1710,14 @@ void llama_batch_compat::init(llama_batch_ext & dst, const llama_batch & batch_i
     }
 }
 
+void llama_batch_compat::init(llama_batch_ext & dst, const llama_batch & batch_inp, size_t n_embd_row) {
+    llama_batch_compat_init_impl(dst, batch_inp, n_embd_row, false);
+}
+
 llama_batch_compat::llama_batch_compat(llama_context * ctx, const llama_batch & batch_inp, size_t n_embd_row) {
     batch_ext = new llama_batch_ext(ctx);
-    init(*batch_ext, batch_inp, n_embd_row);
+    const bool stage_1d_pos = ctx != nullptr && accord_stage_uses_1d_pos(ctx->get_cparams());
+    llama_batch_compat_init_impl(*batch_ext, batch_inp, n_embd_row, stage_1d_pos);
 }
 
 llama_batch_compat::~llama_batch_compat() {

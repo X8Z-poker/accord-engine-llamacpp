@@ -44,6 +44,18 @@ set(LLAMA_CORE_SOURCES
     unicode.cpp
 )
 
+set(ACCORD_WIRE_C_INCLUDE_DIR "" CACHE PATH "Path to Accord accord-wire-c include directory (containing accord_wire.h)")
+set(ACCORD_WIRE_C_LIB "" CACHE FILEPATH "Path to Accord accord-wire-c link library (accord_wire_c.lib / accord_wire_c.dll.lib / libaccord_wire_c.so / libaccord_wire_c.a)")
+
+set(LLAMA_ACCORD_REMOTE_EXPERTS OFF)
+if (ACCORD_WIRE_C_INCLUDE_DIR AND EXISTS "${ACCORD_WIRE_C_INCLUDE_DIR}/accord_wire.h"
+    AND ACCORD_WIRE_C_LIB AND EXISTS "${ACCORD_WIRE_C_LIB}"
+    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/accord-remote-experts.cpp")
+    list(APPEND LLAMA_CORE_SOURCES accord-remote-experts.cpp)
+    set(LLAMA_ACCORD_REMOTE_EXPERTS ON)
+    message(STATUS "llama: Accord remote experts enabled (${ACCORD_WIRE_C_INCLUDE_DIR})")
+endif()
+
 add_library(llama
             ../include/llama.h
             ${LLAMA_CORE_SOURCES}
@@ -71,6 +83,15 @@ target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 
 find_package(Threads REQUIRED)
 target_link_libraries(llama PUBLIC ggml PRIVATE Threads::Threads)
+
+if (LLAMA_ACCORD_REMOTE_EXPERTS)
+    target_compile_definitions(llama PRIVATE LLAMA_HAVE_ACCORD_REMOTE_EXPERTS=1)
+    target_include_directories(llama PRIVATE "${ACCORD_WIRE_C_INCLUDE_DIR}")
+    target_link_libraries(llama PRIVATE "${ACCORD_WIRE_C_LIB}")
+    if (WIN32)
+        target_link_libraries(llama PUBLIC ws2_32 bcrypt userenv ntdll advapi32 synchronization)
+    endif()
+endif()
 
 if (BUILD_SHARED_LIBS)
     set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)

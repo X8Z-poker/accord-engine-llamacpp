@@ -1,4 +1,5 @@
 #include "models.h"
+#include "llama-accord-stage.h"
 
 void llama_model_gemma3::load_arch_hparams(llama_model_loader & ml) {
     const bool found_swa = ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa, false);
@@ -102,9 +103,11 @@ llama_model_gemma3::graph<iswa>::graph(const llm_graph_params & params) : llm_gr
         inp_attn = build_attn_inp_kv();
     }
 
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    const auto st = accord_stage_bounds(cparams, n_layer);
 
-    for (int il = 0; il < n_layer; ++il) {
+    ggml_tensor * inp_out_ids = st.is_final ? build_inp_out_ids() : nullptr;
+
+    for (int il = st.l0; il < st.l1; ++il) {
         // norm
         cur = build_norm(inpL, model.layers[il].attn_norm, NULL, LLM_NORM_RMS, il);
         cb(cur, "attn_norm", il);
@@ -136,7 +139,7 @@ llama_model_gemma3::graph<iswa>::graph(const llm_graph_params & params) : llm_gr
                     model.layers[il].wo, NULL,
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, 1.0f, il);
         }
-        if (il == n_layer - 1 && inp_out_ids) {
+        if (il == st.l1 - 1 && st.is_final && inp_out_ids) {
             cur  = ggml_get_rows(ctx0,  cur, inp_out_ids);
             inpL = ggml_get_rows(ctx0, inpL, inp_out_ids);
         }
@@ -176,7 +179,12 @@ llama_model_gemma3::graph<iswa>::graph(const llm_graph_params & params) : llm_gr
         // input for next layer
         inpL = cur;
     }
+    accord_stage_record_exit_inp(res->t_layer_inp, st, inpL);
     cur = inpL;
+
+    if (accord_stage_early_return_embd(*this, st, model.output_norm, cur)) {
+        return;
+    }
 
     cur = build_norm(cur,
             model.output_norm, NULL,

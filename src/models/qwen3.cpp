@@ -1,4 +1,5 @@
 #include "models.h"
+#include "llama-accord-stage.h"
 
 void llama_model_qwen3::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -56,6 +57,9 @@ std::unique_ptr<llm_graph_context> llama_model_qwen3::build_arch_graph(const llm
 
 llama_model_qwen3::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
     ggml_tensor * cur = build_backbone();
+    if (cur == nullptr) {
+        return;
+    }
 
     // lm_head
     cur = build_lora_mm(model.output, cur);
@@ -80,9 +84,11 @@ ggml_tensor * llama_model_qwen3::graph::build_backbone() {
 
     auto * inp_attn = build_attn_inp_kv();
 
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    const auto st = accord_stage_bounds(cparams, n_layer);
 
-    for (int il = 0; il < n_layer; ++il) {
+    ggml_tensor * inp_out_ids = st.is_final ? build_inp_out_ids() : nullptr;
+
+    for (int il = st.l0; il < st.l1; ++il) {
         res->t_layer_inp[il] = inpL;
 
         ggml_tensor * inpSA = inpL;
@@ -117,7 +123,7 @@ ggml_tensor * llama_model_qwen3::graph::build_backbone() {
                     model.layers[il].wo, model.layers[il].wo_b,
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, 1.0f/sqrtf(float(n_embd_head)), il);
         }
-        if (il == n_layer - 1 && inp_out_ids) {
+        if (il == st.l1 - 1 && st.is_final && inp_out_ids) {
             cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
@@ -146,7 +152,12 @@ ggml_tensor * llama_model_qwen3::graph::build_backbone() {
         // input for next layer
         inpL = cur;
     }
+    accord_stage_record_exit_inp(res->t_layer_inp, st, inpL);
     cur = inpL;
+
+    if (accord_stage_early_return_embd(*this, st, model.output_norm, cur)) {
+        return nullptr;
+    }
 
     cur = build_norm(cur,
             model.output_norm, NULL,

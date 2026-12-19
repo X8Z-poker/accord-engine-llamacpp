@@ -18,13 +18,15 @@ struct llama_moe_cache_layer {
     ggml_tensor * gate_up_exps;
     bool          weight_before_ffn; // the router weights scale the expert input
     bool          biases;            // the gate or up projection of the experts has a bias
+    bool          remote_eligible = true; // separate gate/up/down, standard SiLU without clamp/biases
 };
 
 // the lookup of the selected experts of a layer in the MoE cache, see llama_moe_cache::build_lookup
 struct llama_moe_cache_lookup {
-    int32_t       il      = -1;
-    ggml_tensor * slots   = nullptr; // [n_expert_used, n_tokens] slots of the selected experts in the MoE cache, nullptr if the layer does not read the cache
-    ggml_tensor * cpu_ids = nullptr; // [n_expert_used, n_tokens] misses computed from the host experts, -1 for the other experts, or nullptr
+    int32_t       il         = -1;
+    ggml_tensor * slots      = nullptr; // [n_expert_used, n_tokens] slots of the selected experts in the MoE cache, nullptr if the layer does not read the cache
+    ggml_tensor * cpu_ids    = nullptr; // [n_expert_used, n_tokens] misses computed from the host experts, -1 for the other experts, or nullptr
+    ggml_tensor * remote_ids = nullptr; // [n_expert_used, n_tokens] misses computed by remote Accord expert worker, -1 for the other experts, or nullptr
 
     // two passes: slots has -1 for the experts that are copied to the cache within the graph, slots_miss has their slots and -1 for the others
     // the first pass reads the cache while the experts are copied, the second pass follows the copies
@@ -62,9 +64,11 @@ public:
     llama_moe_cache_lookup build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const;
 
     // 2. the experts of a layer with slots, from the cache and from the host experts: [n_embd, n_expert_used, n_tokens]
+    //    if remote experts are active, writes the weighted remote sum [n_embd, n_tokens] into *out_remote
     // calls build synchronously; does not retain user_data
     ggml_tensor * build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
-            ggml_tensor * cur, ggml_tensor * selected_experts, llama_moe_cache_build_experts_t build, void * user_data) const;
+            ggml_tensor * cur, ggml_tensor * selected_experts, ggml_tensor * weights,
+            ggml_tensor ** out_remote, llama_moe_cache_build_experts_t build, void * user_data) const;
 
     // weight or input scales of w on the cache device: in cache-slot order, or a copy of the per-tensor scale
     ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind) const;
@@ -82,6 +86,13 @@ public:
 
     // issue the queued uploads, so that the reads of all of them are pipelined with their uploads
     void flush_uploads(ggml_backend_t backend);
+
+    // drain any in-flight remote expert RPC safely (called on compute error or teardown)
+    void drain_inflight() noexcept;
+
+    // clear or consume any sticky remote expert RPC error recorded during graph compute
+    void clear_remote_error() noexcept;
+    bool take_remote_error() noexcept;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 

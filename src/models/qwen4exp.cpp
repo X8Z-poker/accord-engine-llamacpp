@@ -1,4 +1,5 @@
 #include "models.h"
+#include "llama-accord-stage.h"
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
@@ -480,8 +481,23 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 "the indexer cache must track the attention cache cell for cell");
     }
 
-    ggml_tensor * ple_emb = nullptr;
+    const auto st = accord_stage_bounds(cparams, n_layer);
+
+    bool has_ple_in_stage = false;
     if (hparams.ple_n_heads > 0) {
+        for (int il = st.l0; il < st.l1; ++il) {
+            if (hparams.is_ple(il)) {
+                has_ple_in_stage = true;
+                break;
+            }
+        }
+        if (has_ple_in_stage && !st.is_head) {
+            throw std::runtime_error("qwen4exp PLE layer must reside in stage 0 (il_start == 0)");
+        }
+    }
+
+    ggml_tensor * ple_emb = nullptr;
+    if (has_ple_in_stage && model.per_layer_tok_embd != nullptr) {
         ple_emb = build_inp_ple(mctx_hyb);
         // make sure ple_emb and build_inp_embd are in the same graph split
         ggml_build_forward_expand(gf, ple_emb);
@@ -493,30 +509,41 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
 
     // the QSA layers share one set of k-pool inputs
     // the CUDA lightning indexer takes 32 or 64 heads, QSA has a few, so it scores with plain ops
-    llm_graph_input_kpool * inp_kpool = nullptr;
+    bool has_qsa_in_stage = false;
     if (mctx_idx && hparams.indexer_kpool > 0) {
+        for (int il = st.l0; il < st.l1; ++il) {
+            if (!hparams.is_recr(il) && hparams.dsv4_compress_ratios[il] > 0) {
+                has_qsa_in_stage = true;
+                break;
+            }
+        }
+    }
+    llm_graph_input_kpool * inp_kpool = nullptr;
+    if (has_qsa_in_stage) {
         inp_kpool = build_inp_kpool(mctx_hyb);
     }
 
     ggml_tensor * inp_pos     = build_inp_pos();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    ggml_tensor * inp_out_ids = st.is_final ? build_inp_out_ids() : nullptr;
 
-    // the wide residual starts as hc identical copies of the embedding
-    ggml_tensor * res_hc = ggml_repeat_4d(ctx0,
-            ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens),
-            n_embd, hc, n_tokens, 1);
+    // the wide residual starts as hc identical copies of the embedding (or hc-wide stage input when l0 > 0)
+    ggml_tensor * res_hc = (!st.is_head)
+        ? ggml_reshape_3d(ctx0, inpL, n_embd, hc, n_tokens)
+        : ggml_repeat_4d(ctx0,
+                ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens),
+                n_embd, hc, n_tokens, 1);
     cb(res_hc, "hc_init", -1);
     // make sure hc_init is in the same graph split as the first layer (-sm tensor)
     ggml_build_forward_expand(gf, res_hc);
 
-    for (int il = 0; il < n_layer; ++il) {
+    for (int il = st.l0; il < st.l1; ++il) {
         if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
             cb(res->t_layer_inp[il], "layer_inp", il);
             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
         }
 
-        if (hparams.is_ple(il)) {
+        if (hparams.is_ple(il) && ple_emb != nullptr) {
             res_hc = build_ple(inp->get_recr(), ple_emb, res_hc, il);
         }
 
@@ -537,7 +564,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             cur = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
         }
 
-        if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
+        if (il == st.l1 - 1 && st.is_final && crop_before_nextn(inp_out_ids)) {
             // everything below is per token, so drop the rows that produce no output
             cur = ggml_get_rows(ctx0, cur, inp_out_ids);
             attn_mix.inject = ggml_get_rows(ctx0, attn_mix.inject, inp_out_ids);
@@ -565,6 +592,17 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
 
         res_hc = build_cvec(res_hc, il);
         cb(res_hc, "l_last", il);
+    }
+
+    if ((size_t) st.l1 < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[st.l1]) {
+        res->t_layer_inp[st.l1] = hc_stream_mean(ctx0, res_hc);
+        cb(res->t_layer_inp[st.l1], "layer_inp", st.l1);
+        ggml_build_forward_expand(gf, res->t_layer_inp[st.l1]);
+    }
+
+    if (!st.is_final || model.hc_head_norm == nullptr) {
+        accord_stage_early_return_embd(*this, st, nullptr, ggml_reshape_2d(ctx0, res_hc, n_embd * hc, res_hc->ne[2]));
+        return;
     }
 
     // the MTP head reads the hc-wide residual, before the final mixer
@@ -618,6 +656,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     ggml_tensor * tok_embd;
     if (ubatch.token) {
+        GGML_ASSERT(model.tok_embd && "qwen4exp MTP: missing token embedding table");
         tok_embd = ggml_get_rows(ctx0, model.tok_embd, inp->tokens);
     } else {
         tok_embd = inp->embd;

@@ -6,6 +6,10 @@
 #include "llama-mmap.h"
 #include "llama-model.h"
 
+#ifdef LLAMA_HAVE_ACCORD_REMOTE_EXPERTS
+#include "accord-remote-experts.h"
+#endif
+
 #include "ggml-cpp.h"
 
 #include <algorithm>
@@ -234,14 +238,15 @@ struct moe_cache_lru {
     };
 
     // give a slot to each expert selected by ids (n_tokens tokens) in layer il
-    // n_cpu(n) of the n misses are left to the CPU and read a zero slot on the device, they are not cached
+    // remote misses (where is_remote(e) is true) and n_cpu(n) of the remaining misses read a zero slot on the device and are not cached
     // a zero slot is used at most once per token, a miss that does not get one is cached instead
     // returns false if the ids select more distinct experts than there are slots
-    template <typename F>
+    template <typename F, typename R>
     bool plan(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens, int32_t n_used, int32_t n_zero, F && n_cpu,
-            std::vector<fill> & fills, std::vector<fill> & cpu, size_t & n_hit) {
+            R && is_remote, std::vector<fill> & fills, std::vector<fill> & cpu, std::vector<fill> & remote_out, size_t & n_hit) {
         fills.clear();
         cpu.clear();
+        remote_out.clear();
         n_hit = 0;
 
         if (++seen_gen == 0) {
@@ -275,42 +280,72 @@ struct moe_cache_lru {
             }
         }
 
+        bool zero_init = false;
+        auto assign_zero_slot = [&](int32_t e) -> int32_t {
+            if (!zero_init) {
+                GGML_ASSERT((size_t) n_tokens*n_used == n_ids);
+                token_zero.assign(n_tokens, 0);
+                zero_init = true;
+            }
+            uint64_t used = 0;
+            for (int64_t it = 0; it < n_tokens; ++it) {
+                for (int32_t k = 0; k < n_used; ++k) {
+                    if (ids[it*n_used + k] == e) {
+                        used |= token_zero[it];
+                    }
+                }
+            }
+            int32_t z = 0;
+            while (z < 64 && (used >> z & 1)) {
+                z++;
+            }
+            if (z >= n_zero) {
+                return -1;
+            }
+            for (int64_t it = 0; it < n_tokens; ++it) {
+                for (int32_t k = 0; k < n_used; ++k) {
+                    if (ids[it*n_used + k] == e) {
+                        token_zero[it] |= 1ull << z;
+                    }
+                }
+            }
+            return z;
+        };
+
+        // remote-held misses get a VRAM zero slot and are excluded from local CPU misses and GPU uploads
+        if (n_zero > 0 && !misses.empty()) {
+            size_t write_idx = 0;
+            for (size_t i = 0; i < misses.size(); ++i) {
+                const int32_t e = misses[i];
+                if (is_remote(e)) {
+                    const int32_t z = assign_zero_slot(e);
+                    if (z >= 0) {
+                        slots[e] = n_slots + z;
+                        remote_out.push_back({ e, n_slots + z });
+                        continue;
+                    }
+                }
+                misses[write_idx++] = e;
+            }
+            misses.resize(write_idx);
+        }
+
         // the misses with the lowest CRF are left to the CPU, a miss that keeps being used gains CRF and enters the cache
         // all misses are used at the same clock, so their CRF compare without decay
         const size_t n_c = std::min(n_cpu(misses.size()), misses.size());
-        if (n_c > 0) {
+        if (n_c > 0 && n_zero > 0) {
             std::sort(misses.begin(), misses.end(), [&](int32_t a, int32_t b) {
                 const float crf_a = crf[make_key(il, a)];
                 const float crf_b = crf[make_key(il, b)];
                 return crf_a != crf_b ? crf_a < crf_b : a < b;
             });
-            GGML_ASSERT((size_t) n_tokens*n_used == n_ids);
-            token_zero.assign(n_tokens, 0);
             size_t n_keep = n_c;
             for (size_t i = 0; i < n_keep; ) {
                 const int32_t e = misses[i];
-                uint64_t used = 0;
-                for (int64_t it = 0; it < n_tokens; ++it) {
-                    for (int32_t k = 0; k < n_used; ++k) {
-                        if (ids[it*n_used + k] == e) {
-                            used |= token_zero[it];
-                        }
-                    }
-                }
-                int32_t z = 0;
-                while (z < 64 && (used >> z & 1)) {
-                    z++;
-                }
-                if (z >= n_zero) {
+                const int32_t z = assign_zero_slot(e);
+                if (z < 0) {
                     std::swap(misses[i], misses[--n_keep]);
                     continue;
-                }
-                for (int64_t it = 0; it < n_tokens; ++it) {
-                    for (int32_t k = 0; k < n_used; ++k) {
-                        if (ids[it*n_used + k] == e) {
-                            token_zero[it] |= 1ull << z;
-                        }
-                    }
                 }
                 slots[e] = n_slots + z;
                 cpu.push_back({ e, n_slots + z });
@@ -775,6 +810,107 @@ struct moe_cache_reader {
     }
 };
 
+#ifdef LLAMA_HAVE_ACCORD_REMOTE_EXPERTS
+// Matches llm_graph_context::build_moe_ffn remote_eligible (type_op == LLM_FFN_SILU) and !weight_before_ffn
+// so ineligible architectures do not connect, upload weights, reserve zero slots, or disable in-graph lookup.
+static bool accord_arch_supports_remote_experts(llm_arch arch) noexcept {
+    switch (arch) {
+        case LLM_ARCH_LLAMA4:          // weight_before_ffn == true
+        case LLM_ARCH_GEMMA4:          // LLM_FFN_GELU (GeGLU)
+        case LLM_ARCH_GROK:            // LLM_FFN_GELU (GeGLU)
+        case LLM_ARCH_KIMI_K3:         // LLM_FFN_SITU
+        case LLM_ARCH_KIMI_K31:        // LLM_FFN_SITU
+        case LLM_ARCH_RAON1_MINI:      // LLM_FFN_SITU
+        case LLM_ARCH_MINIMAX_M3:      // LLM_FFN_SWIGLU_OAI_MOE
+        case LLM_ARCH_OPENAI_MOE:      // LLM_FFN_SWIGLU_OAI_MOE
+        case LLM_ARCH_SMALLTHINKER:    // LLM_FFN_RELU (ReGLU)
+        case LLM_ARCH_BERT:            // LLM_FFN_GELU
+        case LLM_ARCH_JINA_BERT_V2:    // LLM_FFN_GELU
+        case LLM_ARCH_JINA_BERT_V3:    // LLM_FFN_GELU
+        case LLM_ARCH_NOMIC_BERT:      // LLM_FFN_GELU
+        case LLM_ARCH_NOMIC_BERT_MOE:  // LLM_FFN_GELU
+        case LLM_ARCH_ERGO:            // LLM_FFN_RELU_SQR
+        case LLM_ARCH_NEMOTRON_H:      // LLM_FFN_RELU_SQR
+        case LLM_ARCH_NEMOTRON_H_MOE:  // LLM_FFN_RELU_SQR
+        case LLM_ARCH_INKLING2:        // LLM_FFN_SITU
+        case LLM_ARCH_INKLING2_LOOP:   // LLM_FFN_SITU
+            return false;
+        default:
+            return true;
+    }
+}
+
+struct accord_moe_layer_ud {
+    accord_remote_experts * remote = nullptr;
+    int32_t                 il     = -1;
+};
+
+static void accord_moe_begin_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
+    GGML_UNUSED(nth);
+    if (ith != 0) {
+        return;
+    }
+    auto * ud = static_cast<accord_moe_layer_ud *>(userdata);
+    GGML_ASSERT(ud != nullptr && ud->remote != nullptr);
+    if (ud->remote->has_error()) {
+        static_cast<int32_t *>(dst->data)[0] = 0;
+        return;
+    }
+    const ggml_tensor * cur        = dst->src[0];
+    const ggml_tensor * remote_ids = dst->src[1];
+    const ggml_tensor * weights    = dst->src[2];
+    GGML_ASSERT(cur != nullptr && remote_ids != nullptr && weights != nullptr);
+    GGML_ASSERT(cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur));
+    GGML_ASSERT(remote_ids->type == GGML_TYPE_I32 && ggml_is_contiguous(remote_ids));
+    GGML_ASSERT(weights->type == GGML_TYPE_F32 && ggml_is_contiguous(weights));
+    const int32_t n_embd        = (int32_t) cur->ne[0];
+    const int32_t n_tokens      = (int32_t) remote_ids->ne[1];
+    const int32_t n_expert_used = (int32_t) remote_ids->ne[0];
+    GGML_ASSERT(cur->ne[1] == 1 && cur->ne[2] == n_tokens);
+    GGML_ASSERT(ggml_nelements(weights) == (int64_t) n_expert_used * (int64_t) n_tokens);
+    const bool ok = ud->remote->begin_layer(
+        ud->il,
+        static_cast<const float *>(cur->data),
+        n_embd,
+        n_tokens,
+        static_cast<const int32_t *>(remote_ids->data),
+        static_cast<const float *>(weights->data),
+        n_expert_used);
+    if (!ok) {
+        LLAMA_LOG_ERROR("%s: remote expert begin_layer failed at layer %d\n", __func__, ud->il);
+        ud->remote->drain_inflight();
+    }
+    static_cast<int32_t *>(dst->data)[0] = ok ? 1 : 0;
+}
+
+static void accord_moe_finish_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
+    GGML_UNUSED(nth);
+    if (ith != 0) {
+        return;
+    }
+    auto * ud = static_cast<accord_moe_layer_ud *>(userdata);
+    GGML_ASSERT(ud != nullptr && ud->remote != nullptr);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst));
+    const ggml_tensor * begin_tok = dst->src[0];
+    if (begin_tok != nullptr && static_cast<const int32_t *>(begin_tok->data)[0] == 0) {
+        std::memset(dst->data, 0, ggml_nbytes(dst));
+        return;
+    }
+    const int32_t n_embd   = (int32_t) dst->ne[0];
+    const int32_t n_tokens = (int32_t) dst->ne[1];
+    const bool ok = ud->remote->finish_layer(
+        ud->il,
+        static_cast<float *>(dst->data),
+        n_embd,
+        n_tokens);
+    if (!ok) {
+        LLAMA_LOG_ERROR("%s: remote expert finish_layer failed at layer %d\n", __func__, ud->il);
+        std::memset(dst->data, 0, ggml_nbytes(dst));
+        ud->remote->drain_inflight();
+    }
+}
+#endif
+
 // process-wide ref-counted host-buffer registrations owned by each MoE cache context
 // cudaHostRegister is process-global and not ref-counted, so concurrent contexts sharing a model share entries here
 struct moe_cache_pins {
@@ -977,11 +1113,18 @@ struct llama_moe_cache::impl {
     struct layer {
         int32_t ig = -1;                    // -1 if the layer is not cached
         ggml_tensor * slot_map = nullptr;   // I32 [1, n_expert] in host memory
-        ggml_tensor * slot_map_cpu = nullptr; // looked up in place of slot_map by the graphs with a CPU part, if cpu_share > 0, its data is not used
-        ggml_tensor * cpu_map  = nullptr;   // I32 [1, n_expert] in host memory, if cpu_share > 0
+        ggml_tensor * slot_map_cpu = nullptr; // looked up in place of slot_map by the graphs with a CPU part, if n_zero > 0, its data is not used
+        ggml_tensor * cpu_map  = nullptr;   // I32 [1, n_expert] in host memory, if n_zero > 0
+        ggml_tensor * remote_map = nullptr; // I32 [1, n_expert] in host memory, if remote experts are held for this layer
         std::vector<int32_t> cpu_experts;   // experts set in cpu_map
+        std::vector<int32_t> remote_experts; // experts set in remote_map
         uint32_t cpu_acc = 0;               // fraction of a miss carried over to the next plan, in 1/65536
         int32_t n_used = 0;                 // experts selected per token by the graph, set by build_lookup
+        bool has_remote_experts = false;    // true if remote worker holds at least one expert of this layer
+        bool remote_active      = false;    // true if the current graph's build_lookup emitted remote_ids for this layer
+#ifdef LLAMA_HAVE_ACCORD_REMOTE_EXPERTS
+        accord_moe_layer_ud remote_ud;      // stable per-layer userdata for ggml_custom_4d / ggml_custom_inplace
+#endif
         std::vector<ggml_tensor *> experts; // host expert tensors, in the order of the banks
         std::vector<std::array<std::vector<float>, LLAMA_MOE_CACHE_SCALE_COUNT>> scales;
     };
@@ -997,6 +1140,7 @@ struct llama_moe_cache::impl {
         size_t hits   = 0;
         size_t misses = 0;
         size_t cpu    = 0; // misses computed on the CPU
+        size_t remote = 0; // misses computed on remote Accord expert worker
         size_t bytes  = 0;
     };
 
@@ -1006,6 +1150,7 @@ struct llama_moe_cache::impl {
     static constexpr int64_t max_in_graph = 8;
 
     int32_t n_expert_used;
+    ggml_backend_t cpu_backend = nullptr;
 
     stats stats_small; // up to 8 tokens per ubatch
     stats stats_large;
@@ -1020,6 +1165,7 @@ struct llama_moe_cache::impl {
     std::vector<int32_t> ids;
     std::vector<moe_cache_lru::fill> fills;
     std::vector<moe_cache_lru::fill> cpu;
+    std::vector<moe_cache_lru::fill> remote_fills;
 
     float    cpu_share = 0.0f;
     uint32_t cpu_share_q = 0; // cpu_share in 1/65536, integer so that a simulator can reproduce the rounding
@@ -1027,6 +1173,9 @@ struct llama_moe_cache::impl {
 
     std::unique_ptr<moe_cache_reader> reader;
     std::vector<moe_cache_reader::range> uploads;
+#ifdef LLAMA_HAVE_ACCORD_REMOTE_EXPERTS
+    std::unique_ptr<accord_remote_experts> remote;
+#endif
     moe_cache_pins pins;
 
     // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
@@ -1048,6 +1197,8 @@ struct llama_moe_cache::impl {
                 auto & d = devices.emplace_back();
                 d.backend = backends[i];
                 d.buft    = bufts[i];
+            } else if (dev_type == GGML_BACKEND_DEVICE_TYPE_CPU && cpu_backend == nullptr) {
+                cpu_backend = backends[i];
             }
         }
         if (devices.empty()) {
@@ -1110,9 +1261,75 @@ struct llama_moe_cache::impl {
             return;
         }
 
-        // with misses on the CPU, the n_zero slots after the cached ones stay zero: the device computes these misses as zero
+        bool remote_enabled = false;
+#ifdef LLAMA_HAVE_ACCORD_REMOTE_EXPERTS
+        if (cpu_backend != nullptr && accord_arch_supports_remote_experts(model.arch)) {
+            std::vector<accord_remote_layer_tensors> remote_layers;
+            for (const group & g : groups) {
+                for (int32_t il : g.layers) {
+                    const llama_layer & ml = model.layers[il];
+                    if (ml.ffn_gate_up_exps != nullptr ||
+                        ml.ffn_gate_exps == nullptr || ml.ffn_up_exps == nullptr || ml.ffn_down_exps == nullptr ||
+                        ml.ffn_gate_exps_b != nullptr || ml.ffn_up_exps_b != nullptr ||
+                        ml.ffn_down_exps_b != nullptr || ml.ffn_post_exp_norm != nullptr) {
+                        continue;
+                    }
+                    if (il < (int32_t) model.hparams.swiglu_clamp_exp.size() && model.hparams.swiglu_clamp_exp[il] > 1e-6f) {
+                        continue;
+                    }
+                    bool eligible = true;
+                    for (const ggml_tensor * t : { ml.ffn_gate_exps, ml.ffn_up_exps, ml.ffn_down_exps }) {
+                        if (model.w_scales.get(t) != nullptr || model.w_scales.get_input(t) != nullptr ||
+                            model.hdmd.rot.count(t) > 0) {
+                            eligible = false;
+                            break;
+                        }
+                    }
+                    if (eligible) {
+                        remote_layers.push_back({ il, ml.ffn_gate_exps, ml.ffn_up_exps, ml.ffn_down_exps });
+                    }
+                }
+            }
+            if (!remote_layers.empty()) {
+                if (!no_alloc) {
+                    std::string err;
+                    remote = accord_remote_experts::create_from_env(model, remote_layers, err);
+                    if (!err.empty()) {
+                        LLAMA_LOG_WARN("%s: remote experts disabled: %s\n", __func__, err.c_str());
+                    }
+                    if (remote) {
+                        size_t n_remote_layers = 0;
+                        for (const auto & rl : remote_layers) {
+                            const int32_t n_exp = (int32_t) rl.gate_exps->ne[2];
+                            for (int32_t e = 0; e < n_exp; ++e) {
+                                if (remote->holds(rl.il, e)) {
+                                    layers[rl.il].has_remote_experts = true;
+                                    n_remote_layers++;
+                                    break;
+                                }
+                            }
+                        }
+                        if (n_remote_layers == 0) {
+                            remote.reset();
+                        } else {
+                            remote_enabled = true;
+                        }
+                    }
+                } else {
+                    const char * env_remote = getenv("ACCORD_REMOTE_EXPERTS");
+                    remote_enabled = (env_remote != nullptr && *env_remote != '\0');
+                }
+            }
+        }
+#endif
+
+        // with misses on the CPU or remote worker, the n_zero slots after the cached ones stay zero: the device computes these misses as zero
         // one extra slot at the end, CUDA MMQ can read past the last expert
-        n_zero = cpu_share > 0.0f ? std::min<int32_t>(n_expert_used, 64) : 0;
+        if (remote_enabled) {
+            n_zero = std::min<int32_t>(n_expert_used * 2, 64);
+        } else {
+            n_zero = cpu_share > 0.0f ? std::min<int32_t>(n_expert_used, 64) : 0;
+        }
         auto alloc_size = [&](const group & g, int32_t n_slots) {
             const size_t alignment = ggml_backend_buft_get_alignment(devices[g.id].buft);
             size_t res = 0;
@@ -1171,7 +1388,7 @@ struct llama_moe_cache::impl {
         // or Hadamard-folded experts, and the trace needs the selected experts on the host
         // LLAMA_MOE_CACHE_IN_GRAPH=0 keeps the lookup of the host for all ubatches
         const char * env_in_graph = getenv("LLAMA_MOE_CACHE_IN_GRAPH");
-        const bool in_graph = n_zero == 0 && trace == nullptr && model.hdmd.rot.empty() && (env_in_graph == nullptr || atoi(env_in_graph) != 0);
+        const bool in_graph = !remote_enabled && n_zero == 0 && trace == nullptr && model.hdmd.rot.empty() && (env_in_graph == nullptr || atoi(env_in_graph) != 0);
 
         std::vector<size_t> n_tensors(devices.size(), 0);
         size_t n_tensors_host = 0;
@@ -1186,6 +1403,9 @@ struct llama_moe_cache::impl {
             if (g.n_slots < n_expert_used) {
                 LLAMA_LOG_WARN("%s: MoE cache budget is too small for %zu layers, they are not cached\n", __func__, g.layers.size());
                 g.n_slots = 0;
+                for (int32_t il : g.layers) {
+                    layers[il].has_remote_experts = false;
+                }
                 continue;
             }
             g.lru.init(model.layers.size(), n_expert, g.n_slots);
@@ -1194,7 +1414,10 @@ struct llama_moe_cache::impl {
                 n_scales += std::count_if(rows.begin(), rows.end(), [](int64_t r) { return r > 0; });
             }
             n_tensors[g.id] += (g.ref.size() + n_scales)*(1 + g.layers.size()) + g.n_scalar;
-            n_tensors_host  += g.layers.size()*(n_zero > 0 ? 3 : 1); // slot maps and CPU map
+            for (int32_t il : g.layers) {
+                const bool need_cpu_split = n_zero > 0 && (cpu_share > 0.0f || layers[il].has_remote_experts);
+                n_tensors_host += 1 + (need_cpu_split ? 2 : 0) + (n_zero > 0 && layers[il].has_remote_experts ? 1 : 0);
+            }
         }
         if (n_tensors_host == 0) {
             throw std::runtime_error("MoE cache is too small to hold the experts of one token");
@@ -1283,7 +1506,7 @@ struct llama_moe_cache::impl {
                 ggml_format_name(l.slot_map, "moe_cache.slot_map-%d", il);
                 layer_of[l.slot_map] = { il, false };
                 buf_host_size += GGML_PAD(ggml_nbytes(l.slot_map), alignment_host);
-                if (n_zero > 0) {
+                if (n_zero > 0 && (cpu_share > 0.0f || l.has_remote_experts)) {
                     l.slot_map_cpu = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
                     ggml_format_name(l.slot_map_cpu, "moe_cache.slot_map_cpu-%d", il);
                     layer_of[l.slot_map_cpu] = { il, true };
@@ -1291,6 +1514,14 @@ struct llama_moe_cache::impl {
                     l.cpu_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
                     ggml_format_name(l.cpu_map, "moe_cache.cpu_map-%d", il);
                     buf_host_size += GGML_PAD(ggml_nbytes(l.cpu_map), alignment_host);
+                    if (l.has_remote_experts) {
+                        l.remote_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
+                        ggml_format_name(l.remote_map, "moe_cache.remote_map-%d", il);
+                        buf_host_size += GGML_PAD(ggml_nbytes(l.remote_map), alignment_host);
+#ifdef LLAMA_HAVE_ACCORD_REMOTE_EXPERTS
+                        l.remote_ud = { remote.get(), il };
+#endif
+                    }
                 }
             }
             devices[g.id].buf_size += alloc_size(g, g.n_slots);
@@ -1517,7 +1748,32 @@ struct llama_moe_cache::impl {
         fwrite(ids.data(), sizeof(int32_t), ids.size(), trace);
     }
 
+    void drain_inflight() noexcept {
+#ifdef LLAMA_HAVE_ACCORD_REMOTE_EXPERTS
+        if (remote) {
+            remote->drain_inflight();
+        }
+#endif
+    }
+
+    void clear_remote_error() noexcept {
+#ifdef LLAMA_HAVE_ACCORD_REMOTE_EXPERTS
+        if (remote) {
+            remote->clear_error();
+        }
+#endif
+    }
+
+    bool take_remote_error() noexcept {
+#ifdef LLAMA_HAVE_ACCORD_REMOTE_EXPERTS
+        return remote ? remote->take_error() : false;
+#else
+        return false;
+#endif
+    }
+
     ~impl() {
+        drain_inflight();
         for (group & g : groups) {
             download(g);
         }
@@ -1714,6 +1970,11 @@ struct llama_moe_cache::impl {
     // by the size of the ubatch, which all the layers of a graph share (the last layer can have fewer tokens)
     // not with an eval callback: it can stop the graph between the lookup and the copies
     bool lookup_in_graph(const llm_graph_context & g, int32_t ig) const {
+#ifdef LLAMA_HAVE_ACCORD_REMOTE_EXPERTS
+        if (remote != nullptr) {
+            return false;
+        }
+#endif
         const group & grp = groups[ig];
         const int64_t n_tokens = g.ubatch.n_tokens;
         return grp.dev.ok && g.cparams.cb_eval == nullptr && n_tokens >= 1 && n_tokens <= max_in_graph &&
@@ -1756,6 +2017,18 @@ struct llama_moe_cache::impl {
             }
         }
         return layers[il].cpu_map;
+    }
+
+    ggml_tensor * get_remote_map(int32_t il) const {
+#ifdef LLAMA_HAVE_ACCORD_REMOTE_EXPERTS
+        if (!remote || cpu_backend == nullptr || il < 0 || il >= (int32_t) layers.size()) {
+            return nullptr;
+        }
+        return layers[il].remote_map;
+#else
+        GGML_UNUSED(il);
+        return nullptr;
+#endif
     }
 
     ggml_tensor * get_experts(const ggml_tensor * w) const {
@@ -1866,8 +2139,18 @@ struct llama_moe_cache::impl {
             l.cpu_acc = acc & 0xffff;
             return (size_t) (acc >> 16);
         };
+#ifdef LLAMA_HAVE_ACCORD_REMOTE_EXPERTS
+        const bool use_remote = has_cpu && l.remote_active && l.remote_map != nullptr && remote != nullptr;
+        auto is_remote = [&](int32_t e) {
+            return use_remote && remote->holds(il, e);
+        };
+#else
+        auto is_remote = [&](int32_t) {
+            return false;
+        };
+#endif
         size_t n_hit = 0;
-        if (!g.lru.plan(il, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
+        if (!g.lru.plan(il, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, is_remote, fills, cpu, remote_fills, n_hit)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
         if (has_cpu) {
@@ -1879,6 +2162,17 @@ struct llama_moe_cache::impl {
             for (const auto & f : cpu) {
                 cpu_map[f.expert] = f.expert;
                 l.cpu_experts.push_back(f.expert);
+            }
+        }
+        if (l.remote_map != nullptr) {
+            int32_t * remote_map = (int32_t *) l.remote_map->data;
+            for (int32_t e : l.remote_experts) {
+                remote_map[e] = -1;
+            }
+            l.remote_experts.clear();
+            for (const auto & f : remote_fills) {
+                remote_map[f.expert] = f.expert;
+                l.remote_experts.push_back(f.expert);
             }
         }
 
@@ -1920,8 +2214,9 @@ struct llama_moe_cache::impl {
 
         stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
         st.hits   += n_hit;
-        st.misses += fills.size() + cpu.size();
+        st.misses += fills.size() + cpu.size() + remote_fills.size();
         st.cpu    += cpu.size();
+        st.remote += remote_fills.size();
         st.bytes  += bytes;
 
         // the next copy synchronizes the backend before it changes the slot map again
@@ -1936,8 +2231,13 @@ struct llama_moe_cache::impl {
             if (n == 0) {
                 return;
             }
-            LLAMA_LOG_INFO("llama_moe_cache: %s: hits = %zu, misses = %zu (%zu on the CPU), hit rate = %.2f%%, uploaded = %.2f MiB\n",
-                name, st.hits, st.misses, st.cpu, 100.0*st.hits/n, st.bytes/1024.0/1024.0);
+            if (st.remote > 0) {
+                LLAMA_LOG_INFO("llama_moe_cache: %s: hits = %zu, misses = %zu (%zu on the CPU, %zu remote), hit rate = %.2f%%, uploaded = %.2f MiB\n",
+                    name, st.hits, st.misses, st.cpu, st.remote, 100.0*st.hits/n, st.bytes/1024.0/1024.0);
+            } else {
+                LLAMA_LOG_INFO("llama_moe_cache: %s: hits = %zu, misses = %zu (%zu on the CPU), hit rate = %.2f%%, uploaded = %.2f MiB\n",
+                    name, st.hits, st.misses, st.cpu, 100.0*st.hits/n, st.bytes/1024.0/1024.0);
+            }
         };
         log("ubatch <= 8", stats_small);
         log("ubatch  > 8", stats_large);
@@ -1947,6 +2247,11 @@ struct llama_moe_cache::impl {
         if (reader) {
             LLAMA_LOG_INFO("llama_moe_cache: direct I/O: %.2f MiB read%s\n", reader->bytes/1024.0/1024.0, reader->ok ? "" : ", disabled after a failed read");
         }
+#ifdef LLAMA_HAVE_ACCORD_REMOTE_EXPERTS
+        if (remote) {
+            remote->log_stats("llama_moe_cache");
+        }
+#endif
     }
 };
 
@@ -1977,8 +2282,9 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         cpu_part = cpu_part && !(w != nullptr && g.hdmd != nullptr && g.hdmd->rot.count(w) > 0);
     }
 
-    ggml_tensor * cpu_map  = cpu_part ? pimpl->get_cpu_map(il, selected_experts->ne[1]) : nullptr;
-    ggml_tensor * slot_map = pimpl->get_slot_map(il, selected_experts->ne[1], selected_experts->ne[0], cpu_map != nullptr);
+    ggml_tensor * cpu_map    = cpu_part ? pimpl->get_cpu_map(il, selected_experts->ne[1]) : nullptr;
+    ggml_tensor * remote_map = (cpu_map != nullptr && layer.remote_eligible) ? pimpl->get_remote_map(il) : nullptr;
+    ggml_tensor * slot_map   = pimpl->get_slot_map(il, selected_experts->ne[1], selected_experts->ne[0], cpu_map != nullptr);
     if (slot_map == nullptr) {
         return {};
     }
@@ -2060,7 +2366,8 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     ggml_backend_sched_set_tensor_backend(g.sched, slots, pimpl->backend(il));
     g.cb(slots, "ffn_moe_slots", il);
 
-    pimpl->layers[il].n_used = (int32_t) selected_experts->ne[0];
+    pimpl->layers[il].n_used        = (int32_t) selected_experts->ne[0];
+    pimpl->layers[il].remote_active = (remote_map != nullptr && pimpl->cpu_backend != nullptr);
 
     // add the lookup now: the transform of a Hadamard-folded expert reads host weights and would start its split first
     ggml_build_forward_expand(g.gf, slots);
@@ -2069,17 +2376,73 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     ggml_tensor * cpu_ids = nullptr;
     if (cpu_map != nullptr) {
         cpu_ids = ggml_get_rows(ctx0, cpu_map, ids); // [1, n_expert_used*n_tokens]
+        if (remote_map != nullptr && pimpl->cpu_backend != nullptr) {
+            ggml_backend_sched_set_tensor_backend(g.sched, cpu_ids, pimpl->cpu_backend);
+        }
         cpu_ids = ggml_reshape_2d(ctx0, cpu_ids, selected_experts->ne[0], selected_experts->ne[1]);
     }
 
-    return { il, ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]), cpu_ids };
+    ggml_tensor * remote_ids = nullptr;
+    if (remote_map != nullptr && pimpl->cpu_backend != nullptr) {
+        remote_ids = ggml_get_rows(ctx0, remote_map, ids); // [1, n_expert_used*n_tokens]
+        ggml_backend_sched_set_tensor_backend(g.sched, remote_ids, pimpl->cpu_backend);
+        remote_ids = ggml_reshape_2d(ctx0, remote_ids, selected_experts->ne[0], selected_experts->ne[1]);
+    }
+
+    return { il, ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]), cpu_ids, remote_ids };
 }
 
 ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
-        ggml_tensor * cur, ggml_tensor * selected_experts, llama_moe_cache_build_experts_t build, void * user_data) const {
+        ggml_tensor * cur, ggml_tensor * selected_experts, ggml_tensor * weights,
+        ggml_tensor ** out_remote, llama_moe_cache_build_experts_t build, void * user_data) const {
     GGML_ASSERT(lookup.slots != nullptr);
+    if (out_remote != nullptr) {
+        *out_remote = nullptr;
+    }
 
     ggml_tensor * experts = build(cur, selected_experts, lookup.slots, true, user_data);
+#ifdef LLAMA_HAVE_ACCORD_REMOTE_EXPERTS
+    if (lookup.remote_ids != nullptr && pimpl->remote != nullptr && pimpl->cpu_backend != nullptr &&
+        weights != nullptr && out_remote != nullptr) {
+        GGML_ASSERT(lookup.cpu_ids != nullptr);
+        // 1. GPU cached experts run first in their own split so local CPU + remote LAN overlap with GPU
+        ggml_build_forward_expand(g.gf, experts);
+
+        // 2. Start of CPU split: dispatch weighted-reduce remote experts asynchronously (~5 us)
+        ggml_tensor * weights_c = ggml_is_contiguous(weights) ? weights : ggml_cont(g.ctx0, weights);
+        ggml_tensor * begin_args[3] = { cur, lookup.remote_ids, weights_c };
+        ggml_tensor * begin_tok = ggml_custom_4d(
+            g.ctx0, GGML_TYPE_I32, 1, 1, 1, 1,
+            begin_args, 3,
+            accord_moe_begin_op, /*n_tasks=*/1,
+            &pimpl->layers[lookup.il].remote_ud);
+        ggml_backend_sched_set_tensor_backend(g.sched, begin_tok, pimpl->cpu_backend);
+        g.cb(begin_tok, "ffn_moe_remote_begin", lookup.il);
+        ggml_build_forward_expand(g.gf, begin_tok);
+
+        // 3. Local CPU misses run concurrently with both GPU cached experts and remote worker
+        ggml_tensor * cpu_experts = build(cur, selected_experts, lookup.cpu_ids, false, user_data);
+
+        // 4. End of CPU split: await remote RPC and emit weighted sum [n_embd, n_tokens]
+        ggml_tensor * finish_args[3] = { begin_tok, cpu_experts, lookup.remote_ids };
+        ggml_tensor * remote_out = ggml_custom_4d(
+            g.ctx0, GGML_TYPE_F32, cur->ne[0], cur->ne[2], 1, 1,
+            finish_args, 3,
+            accord_moe_finish_op, /*n_tasks=*/1,
+            &pimpl->layers[lookup.il].remote_ud);
+        ggml_backend_sched_set_tensor_backend(g.sched, remote_out, pimpl->cpu_backend);
+        g.cb(remote_out, "ffn_moe_remote_finish", lookup.il);
+        ggml_build_forward_expand(g.gf, remote_out);
+        *out_remote = remote_out;
+
+        // 5. Combine GPU cached experts + local CPU misses (remote slots are zero in both; remote_out adds after weighted sum)
+        experts = ggml_add(g.ctx0, experts, cpu_experts);
+        g.cb(experts, "ffn_moe_down_merged", lookup.il);
+        return experts;
+    }
+#else
+    GGML_UNUSED(weights);
+#endif
     if (lookup.slots_miss != nullptr) {
         // the cached experts first, so that they are computed while the missing ones are copied, each pass gives zero for the other experts
         ggml_build_forward_expand(g.gf, experts);
@@ -2122,6 +2485,18 @@ void llama_moe_cache::flush_uploads(ggml_backend_t backend) {
         pimpl->reader->upload(backend, pimpl->uploads);
         pimpl->uploads.clear();
     }
+}
+
+void llama_moe_cache::drain_inflight() noexcept {
+    pimpl->drain_inflight();
+}
+
+void llama_moe_cache::clear_remote_error() noexcept {
+    pimpl->clear_remote_error();
+}
+
+bool llama_moe_cache::take_remote_error() noexcept {
+    return pimpl->take_remote_error();
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {

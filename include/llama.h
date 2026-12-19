@@ -358,13 +358,19 @@ extern "C" {
         // override key-value pairs of the model meta data
         const struct llama_model_kv_override * kv_overrides;
 
+        // optional layer-window loading (for multi-stage execution; il_load_end < 0 loads full model)
+        int32_t il_load_start; // first layer block to load (inclusive, default: 0)
+        int32_t il_load_end;   // end layer block to load (exclusive, -1 = full model, default: -1)
+
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights
         bool check_tensors;   // validate model tensor data
         bool use_extra_bufts; // use extra buffer types (used for weight repacking)
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
-        bool load_mtp;        // whether to load MTP layers
+        bool load_mtp;         // whether to load MTP layers
+        bool load_output_head; // also load output head (+ MTP blocks if load_mtp) on a partial head stage
+        bool skip_output_head; // skip output head (+ MTP blocks) even when il_load_end reaches n_layer
     };
 
     struct llama_sampler_seq_config {
@@ -436,6 +442,11 @@ extern "C" {
         // a source/target/parent context
         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
         struct llama_context * ctx_other;
+
+        // optional layer-window execution (for multi-stage execution; il_end < 0 runs through n_layer)
+        int32_t il_start;        // first layer block to execute (inclusive, default: 0)
+        int32_t il_end;          // end layer block to execute (exclusive, -1 = n_layer, default: -1)
+        bool    skip_output_head; // return raw hidden state instead of output head even when il_end == n_layer
     };
 
     struct llama_model_tensor_override {
@@ -600,6 +611,26 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_embd       (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_embd_inp   (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_embd_out   (const struct llama_model * model);
+    // Returns the hyper-connection stream multiplier at stage boundaries (dsv4_hc_mult if > 1, else 1).
+    LLAMA_API int32_t llama_model_stage_hc_mult(const struct llama_model * model);
+    // Exact tensor byte breakdown for the loaded model (works with no_alloc probe models too).
+    // Sums non-expert (dense/attn/GDN/norm/embd/head) bytes vs MoE expert tensor bytes (`*_exps*`).
+    // Returns true on success.
+    LLAMA_API bool llama_model_stage_size_breakdown(
+            const struct llama_model * model,
+            uint64_t * out_non_expert_bytes,
+            uint64_t * out_expert_bytes);
+    // Hybrid/SWA/MLA-aware KV cache + recurrent state byte estimate for layers in [stage_lo, stage_hi).
+    LLAMA_API uint64_t llama_model_stage_estimate_kv_bytes(
+            const struct llama_model * model,
+            int32_t stage_lo,
+            int32_t stage_hi,
+            int32_t max_context,
+            enum ggml_type type_k,
+            enum ggml_type type_v,
+            uint32_t n_rs_seq);
+    // Returns number of embedded NextN/MTP blocks (n_layer_all - n_layer, 0 if none).
+    LLAMA_API int32_t llama_model_n_mtp_layers(const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer_nextn(const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer_swa  (const struct llama_model * model);

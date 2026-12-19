@@ -1,4 +1,5 @@
 #include "models.h"
+#include "llama-accord-stage.h"
 
 void llama_model_glm4::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,    hparams.f_norm_rms_eps);
@@ -60,8 +61,12 @@ void llama_model_glm4::load_arch_tensors(llama_model_loader &) {
         }
 
         // numerical issues with F16 accumulators
-        prec_policy.set_acc(layer.wo,       GGML_PREC_BF16);
-        prec_policy.set_acc(layer.ffn_down, GGML_PREC_BF16);
+        if (layer.wo) {
+            prec_policy.set_acc(layer.wo,       GGML_PREC_BF16);
+        }
+        if (layer.ffn_down) {
+            prec_policy.set_acc(layer.ffn_down, GGML_PREC_BF16);
+        }
     }
 }
 
@@ -80,21 +85,23 @@ llama_model_glm4::graph::graph(const llm_graph_params & params) : llm_graph_cont
     inpL = build_inp_embd(model.tok_embd);
 
     bool use_mrope = hparams.use_mrope();
-    if (ubatch.embd && !use_mrope) {
+    if (ubatch.embd && !use_mrope && cparams.il_start == 0) {
         // unfortunately, we need to forcefully stop here, to avoid users complaining about wrong results
         GGML_ABORT("This GGUF does not support multimodal. Please reconvert it.");
     }
+
+    const auto st = accord_stage_bounds(cparams, n_layer);
 
     // inp_pos - contains the positions
     ggml_tensor * inp_pos = build_inp_pos();
 
     auto * inp_attn = build_attn_inp_kv();
 
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    ggml_tensor * inp_out_ids = st.is_final ? build_inp_out_ids() : nullptr;
 
     // Only process up to last layer (skip final NextN layer)
     // Final layer tensors are loaded but not processed in forward pass
-    for (int il = 0; il < n_layer; ++il) {
+    for (int il = st.l0; il < st.l1; ++il) {
         ggml_tensor * inpSA = inpL;
 
         // Pre-attention norm
@@ -118,7 +125,7 @@ llama_model_glm4::graph::graph(const llm_graph_params & params) : llm_graph_cont
                     model.layers[il].wo, NULL,
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, 1.0f / sqrtf(float(n_embd_head)), il);
         }
-        if (il == n_layer - 1 && inp_out_ids) {
+        if (il == st.l1 - 1 && st.is_final && inp_out_ids) {
             cur   = ggml_get_rows(ctx0, cur, inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
@@ -156,6 +163,12 @@ llama_model_glm4::graph::graph(const llm_graph_params & params) : llm_graph_cont
         // input for next layer
         inpL = cur;
     }
+    accord_stage_record_exit_inp(res->t_layer_inp, st, inpL);
+
+    if (accord_stage_early_return_embd(*this, st, model.output_norm, inpL)) {
+        return;
+    }
+
     // Final norm
     cur = build_norm(inpL, model.output_norm, NULL, LLM_NORM_RMS, -1);
 

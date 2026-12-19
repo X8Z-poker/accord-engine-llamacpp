@@ -1,4 +1,5 @@
 #include "models.h"
+#include "llama-accord-stage.h"
 #include "llama-impl.h"
 
 void llama_model_gemma4::load_arch_hparams(llama_model_loader & ml) {
@@ -184,6 +185,12 @@ public:
 llama_model_gemma4::graph::graph(const llm_graph_params & params) :
         llm_graph_context(params),
         n_embd_per_layer(model.hparams.n_embd_per_layer) {
+    const auto st = accord_stage_bounds(cparams, n_layer);
+
+    if (!st.is_head && hparams.n_embd_per_layer > 0) {
+        throw std::runtime_error("gemma4 with per-layer embeddings (n_embd_per_layer > 0) does not support multi-stage split with il_start > 0");
+    }
+
     ggml_tensor * cur;
     ggml_tensor * inpL;
 
@@ -222,7 +229,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
         cparams.embeddings_nextn && !cparams.embeddings_nextn_masked;
 
     // KV-shared layers do not write to the KV cache, so prune non-output token rows before the first KV-shared layer
-    bool prune_shared = !needs_unmasked_nextn &&
+    bool prune_shared = st.is_final && !needs_unmasked_nextn &&
                         hparams.n_layer_kv_from_start > 0 && hparams.n_layer_kv_from_start < n_layer &&
                         !cparams.embeddings;
     for (int il = (int) hparams.n_layer_kv_from_start; prune_shared && il <= n_layer; ++il) {
@@ -233,9 +240,9 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
 
     ggml_tensor * inp_prune_ids = nullptr;
     ggml_tensor * inp_prune_keep = nullptr;
-    ggml_tensor * inp_out_ids = prune_shared ? nullptr : build_inp_out_ids();
+    ggml_tensor * inp_out_ids = (prune_shared || !st.is_final) ? nullptr : build_inp_out_ids();
 
-    for (int il = 0; il < n_layer; ++il) {
+    for (int il = st.l0; il < st.l1; ++il) {
         if (prune_shared && il == (int) hparams.n_layer_kv_from_start) {
             ggml_tensor * full     = inp_attn->self_attn_mask.raw;
             ggml_tensor * full_swa = inp_attn->self_attn_mask_swa.raw;
@@ -351,7 +358,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
         }
 
         // keep all rows when extracting unmasked nextn embeddings (MTP target needs the hidden state for every token)
-        if (!prune_shared && il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
+        if (!prune_shared && il == st.l1 - 1 && st.is_final && crop_before_nextn(inp_out_ids)) {
             cur  = ggml_get_rows(ctx0,  cur, inp_out_ids);
             inpL = ggml_get_rows(ctx0, inpL, inp_out_ids);
         }
@@ -449,7 +456,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
 
             if (prune_shared && !hparams.has_kv(il)) {
                 inp_this_layer = ggml_get_rows(ctx0, inp_this_layer, inp_prune_ids);
-            } else if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
+            } else if (il == st.l1 - 1 && st.is_final && crop_before_nextn(inp_out_ids)) {
                 inp_this_layer = ggml_get_rows(ctx0, inp_this_layer, inp_out_ids);
             }
 
@@ -474,7 +481,13 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
         // input for next layer
         inpL = cur;
     }
+    accord_stage_record_exit_inp(res->t_layer_inp, st, inpL);
     cur = inpL;
+
+    if (accord_stage_early_return_embd(*this, st, model.output_norm, cur)) {
+        return;
+    }
+
     if (prune_shared) {
         cur = ggml_get_rows(ctx0, cur, inp_prune_keep);
     }

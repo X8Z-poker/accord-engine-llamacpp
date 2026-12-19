@@ -1,3 +1,7 @@
+> **Accord Plugin Fork Notice (`accord-engine-llamacpp`)**:
+> For vulnerabilities in the Accord adapter or `ACRD` integration added by this fork, please report them privately following the [Accord Security Policy](https://github.com/X8Z-poker/Accord/blob/main/SECURITY.md) (do not report fork-only issues to upstream `ggml-org/llama.cpp` or disclose them in public PRs).
+> The policy text below — including its upstream AI disclosure rules and upstream `AGENTS.md` reference — is preserved verbatim for upstream `ggml-org/llama.cpp` issues only. For this fork's repository rules and agent guidelines, see [AGENTS.md](AGENTS.md).
+
 # Security Policy
 
  - [**Reporting a vulnerability**](#reporting-a-vulnerability)

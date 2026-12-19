@@ -1,3 +1,7 @@
+> **Accord Plugin Fork (`accord-engine-llamacpp`)**: Out-of-process [`Accord`](https://github.com/X8Z-poker/Accord) `ACRD 0.6.0` (C-ABI v4) stage worker, Expert Fabric host, and Expert Fabric worker (`--accord-expert-worker`) plugin built on [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) (MIT License, zero diffs under `ggml/`).
+> See [`ACCORD_PLUGIN_README.md`](ACCORD_PLUGIN_README.md) (English) / [`ACCORD_PLUGIN_README.ja.md`](ACCORD_PLUGIN_README.ja.md) (日本語) for CLI options, environment variables, and build instructions, and [`LICENSE`](LICENSE) for the MIT license notice.
+> The upstream `llama.cpp` README is preserved below for reference.
+
 # llama.cpp
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)

@@ -1,3 +1,8 @@
+> **Accord Plugin Fork Notice (`accord-engine-llamacpp`)**:
+> This repository is an MIT-licensed Accord `ACRD 0.6.0` plugin fork of [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp).
+> Please open fork-specific bug reports and pull requests against this fork (or [`X8Z-poker/Accord`](https://github.com/X8Z-poker/Accord) for protocol/coordinator changes) rather than upstream `ggml-org/llama.cpp`. For this fork's patch boundaries, MIT license rules, and verification checks, see [AGENTS.md](AGENTS.md) and [UPSTREAM_SYNC.md](UPSTREAM_SYNC.md) (note that upstream `CODEOWNERS` has been removed in this fork).
+> The sections below — including upstream AI usage rules and references to upstream `AGENTS.md` / `CODEOWNERS` — are preserved from upstream `ggml-org/llama.cpp` for reference.
+
 # Contributors
 
 The project differentiates between 3 levels of contributors:

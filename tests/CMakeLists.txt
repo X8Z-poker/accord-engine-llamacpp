@@ -455,3 +455,20 @@ if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
     target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)
 endif()
+
+if (ACCORD_WIRE_C_INCLUDE_DIR AND EXISTS "${ACCORD_WIRE_C_INCLUDE_DIR}/accord_wire.h"
+    AND ACCORD_WIRE_C_LIB AND EXISTS "${ACCORD_WIRE_C_LIB}"
+    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test-accord-remote-experts.cpp"
+    AND EXISTS "${PROJECT_SOURCE_DIR}/src/accord-remote-experts.cpp")
+    llama_build_and_test(test-accord-remote-experts.cpp
+        ${PROJECT_SOURCE_DIR}/src/accord-remote-experts.cpp
+        LABEL behavior LINK ggml Threads::Threads)
+    target_compile_definitions(test-accord-remote-experts PRIVATE LLAMA_HAVE_ACCORD_REMOTE_EXPERTS=1)
+    target_include_directories(test-accord-remote-experts PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        "${ACCORD_WIRE_C_INCLUDE_DIR}")
+    target_link_libraries(test-accord-remote-experts PRIVATE "${ACCORD_WIRE_C_LIB}")
+    if (WIN32)
+        target_link_libraries(test-accord-remote-experts PRIVATE ws2_32 bcrypt userenv ntdll advapi32 synchronization)
+    endif()
+endif()
